@@ -21,12 +21,14 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3 :: Only",
 ]
-dependencies = ["livekit-agents[codecs]>=1.9.0"]
+# upper bound: the plugin reaches internal livekit-agents APIs; bump it with an upstream sync
+dependencies = ["livekit-agents[codecs]>=1.9.0,<1.10"]
 
 [project.urls]
 Documentation = "https://docs.livekit.io"
 Website = "https://livekit.io/"
-Source = "https://github.com/livekit/agents"
+Source = "https://github.com/unify-apps/livekit-elevenlabs-plugin"
+Upstream = "https://github.com/livekit/agents"
 
 [tool.hatch.version]
 path = "livekit/plugins/elevenlabs/version.py"
