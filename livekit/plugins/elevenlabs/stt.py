@@ -20,7 +20,7 @@ import json
 import math
 import os
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, TypedDict
 from urllib.parse import quote
 
@@ -44,7 +44,7 @@ from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer, http_context, is_given
 from livekit.agents.voice.io import TimedString
 
-from ._turn_detection import TurnDetection
+from ._turn_detection import TURN_END_THRESHOLD, TurnDetection
 from ._utils import PeriodicCollector, trace_id_from_headers
 from .log import logger
 from .models import STTRealtimeSampleRates
@@ -103,6 +103,31 @@ def _validate_commit_strategy(model: str, commit_strategy: NotGivenOr[CommitStra
         raise ValueError("turn_prediction is only supported for scribe_v3_live")
 
 
+def _validate_turn_thresholds(
+    commit_strategy: NotGivenOr[CommitStrategy],
+    *,
+    end_of_turn_threshold: NotGivenOr[float],
+    eager_end_of_turn_threshold: NotGivenOr[float],
+) -> None:
+    for name, value, low in (
+        ("end_of_turn_threshold", end_of_turn_threshold, 0.7),
+        ("eager_end_of_turn_threshold", eager_end_of_turn_threshold, 0.3),
+    ):
+        if not is_given(value):
+            continue
+        if commit_strategy != "turn_prediction":
+            raise ValueError(f'{name} requires commit_strategy="turn_prediction"')
+        if not low <= value <= 0.95:
+            raise ValueError(f"{name} must be between {low} and 0.95, got {value}")
+
+    end_of_turn = end_of_turn_threshold if is_given(end_of_turn_threshold) else TURN_END_THRESHOLD
+    if is_given(eager_end_of_turn_threshold) and not eager_end_of_turn_threshold <= end_of_turn:
+        raise ValueError(
+            f"eager_end_of_turn_threshold ({eager_end_of_turn_threshold}) must be less than "
+            f"or equal to end_of_turn_threshold ({end_of_turn})"
+        )
+
+
 def _warn_missing_turn_prediction_vad(
     model: str, commit_strategy: NotGivenOr[CommitStrategy], vad: vad_module.VAD | None
 ) -> None:
@@ -134,6 +159,17 @@ class STTOptions:
     audio_chunk_duration_ms: int = 50
     commit_strategy: NotGivenOr[CommitStrategy] = NOT_GIVEN
     multilang_mode: bool = False
+    filter_background_audio: bool = False
+    end_of_turn_threshold: NotGivenOr[float] = NOT_GIVEN
+    eager_end_of_turn_threshold: NotGivenOr[float] = NOT_GIVEN
+
+    @property
+    def resolved_end_of_turn_threshold(self) -> float:
+        if self.resolved_commit_strategy == "turn_prediction" and is_given(
+            self.end_of_turn_threshold
+        ):
+            return self.end_of_turn_threshold
+        return TURN_END_THRESHOLD
 
     @property
     def resolved_commit_strategy(self) -> CommitStrategy:
@@ -157,6 +193,8 @@ class STT(stt.STT):
         audio_chunk_duration_ms: int = 50,
         server_vad: NotGivenOr[VADOptions | None] = NOT_GIVEN,
         commit_strategy: NotGivenOr[CommitStrategy] = NOT_GIVEN,
+        end_of_turn_threshold: NotGivenOr[float] = NOT_GIVEN,
+        eager_end_of_turn_threshold: NotGivenOr[float] = NOT_GIVEN,
         vad: vad_module.VAD | None = None,
         include_timestamps: bool = False,
         http_session: aiohttp.ClientSession | None = None,
@@ -167,6 +205,7 @@ class STT(stt.STT):
         enable_logging: bool = True,
         previous_text: NotGivenOr[str] = NOT_GIVEN,
         multilang_mode: NotGivenOr[bool] = NOT_GIVEN,
+        filter_background_audio: NotGivenOr[bool] = NOT_GIVEN,
     ) -> None:
         """
         Create a new instance of ElevenLabs STT.
@@ -201,6 +240,14 @@ class STT(stt.STT):
                 If omitted, uses vad when server_vad is a dict, otherwise manual.
                 An explicit strategy takes precedence over server_vad. turn_prediction is only
                 supported for scribe_v3_live and uses VAD as a fallback.
+            end_of_turn_threshold (NotGivenOr[float]): Turn probability at which the server
+                commits the turn, 0.7 to 0.95. Requires commit_strategy="turn_prediction".
+                Not sent when omitted, so the server default of 0.9 applies.
+            eager_end_of_turn_threshold (NotGivenOr[float]): Turn probability at which the server
+                reports that the turn has probably ended, 0.3 to 0.95 and at most
+                `end_of_turn_threshold`. The plugin emits a preflight transcript for it, and an
+                interim transcript if the user resumes. Requires commit_strategy="turn_prediction".
+                Disabled when omitted.
             vad (vad.VAD | None): Optional local VAD used to distinguish suspected forced
                 segment commits from turn ends on scribe_v3_live. Only used with automatic
                 commit strategies. It does not replace server-side turn prediction.
@@ -225,6 +272,9 @@ class STT(stt.STT):
                 audio chunk to improve transcription accuracy. Only supported for realtime models.
             multilang_mode (NotGivenOr[bool]): Follow language switches, including mid-sentence,
                 transcribing each language in its own script. Only supported for scribe_v3_live.
+            filter_background_audio (NotGivenOr[bool]): When True, the server filters background
+                audio before transcribing. Only sent on the realtime WebSocket. Sessions started
+                with it cannot be resumed.
         """
 
         if (
@@ -260,6 +310,11 @@ class STT(stt.STT):
         _validate_commit_strategy(model, commit_strategy)
         if multilang_mode is True and model != "scribe_v3_live":
             raise ValueError("multilang_mode is only supported for scribe_v3_live")
+        _validate_turn_thresholds(
+            commit_strategy,
+            end_of_turn_threshold=end_of_turn_threshold,
+            eager_end_of_turn_threshold=eager_end_of_turn_threshold,
+        )
         _warn_missing_turn_prediction_vad(model, commit_strategy, vad)
 
         if not use_realtime and is_given(server_vad):
@@ -305,6 +360,8 @@ class STT(stt.STT):
             audio_chunk_duration_ms=audio_chunk_duration_ms,
             server_vad=server_vad,
             commit_strategy=commit_strategy,
+            end_of_turn_threshold=end_of_turn_threshold,
+            eager_end_of_turn_threshold=eager_end_of_turn_threshold,
             include_timestamps=include_timestamps,
             model_id=model,
             keyterms=keyterms,
@@ -312,6 +369,7 @@ class STT(stt.STT):
             enable_logging=enable_logging,
             previous_text=resolved_previous_text,
             multilang_mode=multilang_mode is True,
+            filter_background_audio=filter_background_audio is True,
         )
         super().__init__(
             capabilities=STTCapabilities(
@@ -848,6 +906,14 @@ class SpeechStream(stt.SpeechStream):
         if self._language_detection:
             params.append("include_language_detection=true")
 
+        if self._opts.resolved_commit_strategy == "turn_prediction":
+            if is_given(self._opts.end_of_turn_threshold):
+                params.append(f"end_of_turn_threshold={self._opts.end_of_turn_threshold}")
+            if is_given(self._opts.eager_end_of_turn_threshold):
+                params.append(
+                    f"eager_end_of_turn_threshold={self._opts.eager_end_of_turn_threshold}"
+                )
+
         if (server_vad := self._server_vad) is not None:
             if (
                 vad_silence_threshold_secs := server_vad.get("vad_silence_threshold_secs")
@@ -879,6 +945,9 @@ class SpeechStream(stt.SpeechStream):
 
         if self._opts.multilang_mode:
             params.append("multilang_mode=true")
+
+        if self._opts.filter_background_audio:
+            params.append("filter_background_audio=true")
 
         if is_given(self._opts.keyterms):
             params.extend(f"keyterms={quote(keyterm)}" for keyterm in self._opts.keyterms)
@@ -994,6 +1063,26 @@ class SpeechStream(stt.SpeechStream):
         elif message_type in ("committed_transcript", "committed_transcript_with_timestamps"):
             # the other copy of a commit the branch above already emitted
             pass
+
+        elif message_type == "eager_end_of_turn" and is_given(
+            self._opts.eager_end_of_turn_threshold
+        ):
+            if self._speaking and text.strip() and not self._turn_detection.awaiting_final:
+                if speech_data.end_time <= self.start_time_offset:
+                    speech_data = replace(speech_data, start_time=0.0, end_time=0.0)
+                self._event_ch.send_nowait(
+                    stt.SpeechEvent(
+                        type=SpeechEventType.PREFLIGHT_TRANSCRIPT, alternatives=[speech_data]
+                    )
+                )
+
+        elif message_type == "turn_resumed" and is_given(self._opts.eager_end_of_turn_threshold):
+            if self._speaking and text.strip():
+                self._event_ch.send_nowait(
+                    stt.SpeechEvent(
+                        type=SpeechEventType.INTERIM_TRANSCRIPT, alternatives=[speech_data]
+                    )
+                )
 
         elif message_type == "session_started":
             # Session initialization message - informational only
